@@ -125,7 +125,7 @@ def train_and_upgrade_model(trigger_reason="Daily Post-Market Evolution"):
             return False, f"Not enough closed 5m long data to train walk-forward model (currently {len(df)}, need >= 40)."
 
         # Deduplicate same-ticker same-5m-bucket rows so OOB / Walk-Forward is never inflated
-        df['ts_parsed'] = pd.to_datetime(df['timestamp'], utc=True, errors='coerce')
+        df['ts_parsed'] = pd.to_datetime(df['timestamp'], format='mixed', utc=True, errors='coerce')
         df = df.dropna(subset=['ts_parsed']).sort_values('ts_parsed').reset_index(drop=True)
         df['bucket_5m'] = df['ts_parsed'].dt.floor('5min')
         df = df.drop_duplicates(subset=['ticker', 'bucket_5m'], keep='first').reset_index(drop=True)
