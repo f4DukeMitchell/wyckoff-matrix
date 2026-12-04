@@ -88,8 +88,8 @@ TIMEFRAMES = [
     {"interval": "1h", "period": "60d", "lookback": 100},
     {"interval": "1d", "period": "2y", "lookback": 100}
 ]
-SL_BUFFER = 0.01
-MIN_R_UNITS = 0.55  # Dynamic Sweet-Spot Floor: Captures valid 0.55R+ setups across expanded ticker universe
+SL_BUFFER = 0.0015  # V13 Fix: Tight 0.15% structural fallback (primary stop uses 0.25x ATR14, capped <= 1.0% intraday)
+MIN_R_UNITS = 1.25  # V13 Minimum Reward-to-Risk Ratio for intraday setups
 VOL_LIMIT = 1.2
 
 last_alerted = {ticker: 0 for ticker in TICKERS}
@@ -233,17 +233,62 @@ def get_macro_context():
     return spy_bullish, spy_ret, vix_ret
 
 def get_spy_trend():
-    """Get SPY macro trend using 9-period SuperTrend via 100% Public.com API."""
+    """Get SPY macro trend using Daily SMA200 (primary V13 Stage-2 filter) + 1H fallback."""
     try:
+        spy_d = get_public_bars_sync("SPY", "1d") if PUBLIC_DATA_ENABLED else pd.DataFrame()
+        if spy_d is not None and len(spy_d) >= 50:
+            c_d = spy_d['Close'].values.flatten().astype(float)
+            sma_len = 200 if len(c_d) >= 200 else 50
+            return bool(c_d[-1] > float(np.mean(c_d[-sma_len:])))
         spy = get_public_bars_sync("SPY", "1h") if PUBLIC_DATA_ENABLED else pd.DataFrame()
-        if spy.empty: return True  # default bullish
+        if spy.empty: return True
         highs = spy['High'].values.flatten().astype(float)
         lows = spy['Low'].values.flatten().astype(float)
         closes = spy['Close'].values.flatten().astype(float)
         u9 = get_supertrend(highs, lows, closes, 9, 9.0)
-        return bool(u9[-1])  # True = SPY bullish
-    except:
+        return bool(u9[-1])
+    except Exception:
         return True
+
+
+_HTF_STAGE2_CACHE = {}
+
+def get_htf_stage2_context(ticker: str) -> dict:
+    """
+    V13 Higher-Timeframe Stage-2 Institutional Uptrend Check (cached 4 hours per ticker):
+    Verifies Daily Close > SMA200 (or SMA50 if <200 bars) so intraday 5m entries NEVER buy
+    stocks in multi-week institutional markdowns.
+    """
+    sym = (ticker or "").upper()
+    now_ts = time.time()
+    cached = _HTF_STAGE2_CACHE.get(sym)
+    if cached and (now_ts - cached["ts"] < 14400):
+        return cached
+
+    ctx = {"ts": now_ts, "uptrend": False, "sma200": 0.0, "ema5": 0.0, "atr14": 0.0}
+    try:
+        from data_feed_public import _get_cache
+        d1 = _get_cache(sym, "1d", max_age_sec=86400)
+        if d1 is None or len(d1) < 50:
+            d1 = get_public_bars_sync(sym, "1d") if PUBLIC_DATA_ENABLED else pd.DataFrame()
+        if d1 is not None and len(d1) >= 50:
+            c_vals = d1["Close"].values.flatten().astype(float)
+            h_vals = d1["High"].values.flatten().astype(float)
+            l_vals = d1["Low"].values.flatten().astype(float)
+            sma200 = float(np.mean(c_vals[-200:])) if len(c_vals) >= 200 else float(np.mean(c_vals[-50:]))
+            ema5 = float(pd.Series(c_vals).ewm(span=5, adjust=False).iloc[-1])
+            tr = np.maximum(h_vals[1:] - l_vals[1:], np.maximum(np.abs(h_vals[1:] - c_vals[:-1]), np.abs(l_vals[1:] - c_vals[:-1])))
+            atr14 = float(np.mean(tr[-14:])) if len(tr) >= 14 else float(np.mean(tr))
+            ctx.update({
+                "uptrend": bool(c_vals[-1] > sma200),
+                "sma200": sma200,
+                "ema5": ema5,
+                "atr14": atr14
+            })
+    except Exception:
+        pass
+    _HTF_STAGE2_CACHE[sym] = ctx
+    return ctx
 
 # --- SECTOR ETF MAPPING & CONTEXT ---
 SECTOR_MAP = {
@@ -590,81 +635,99 @@ def evaluate_ticker_data(ticker, df, interval, lookback, spy_bullish, hour_of_da
         except Exception:
             orb_regime_code = 0
 
-        # WYCKOFF PHASE C ACCUMULATION ENGINE (SPRING & CONFIRMED SECONDARY TEST GATE)
-        # 1. Structural Liquidity Sweep: Price probed below Range Low in previous 1 to 10 bars
-        sweep_bars_long = [k for k in range(max(0, curr - 10), curr) if lows[k] < range_low[k]]
-        has_spring_sweep = len(sweep_bars_long) > 0
-        spring_trough = min(lows[k] for k in sweep_bars_long) if has_spring_sweep else lows[curr]
-        
-        # Current bar sweep status
-        c_below_curr = (lows[curr] < range_low[curr]) or (curr >= 1 and lows[curr-1] < range_low[curr-1])
-        
-        # Range height and price position within trading range
-        tr_height = max(0.01, range_high[curr] - range_low[curr])
-        price_in_range_ratio = (closes[curr] - range_low[curr]) / tr_height
-        
-        # Indicator 2.4: Secondary Test Volume Dry-Up (Supply Exhaustion)
-        prev_v = vols[curr - 1] if curr >= 1 else 1.0
-        st_vol_ratio = float(vols[curr] / prev_v) if prev_v > 0 else 1.0
-        st_volume_dry = (rel_vol[curr] < 0.75) or (st_vol_ratio < 0.75)
-        
-        # Mode 2: High-Volume Institutional Absorption Spring (Shakeout with Hammer CLV >= 0.65 & Positive CVD >= 0.20)
-        vol_absorption = (rel_vol[curr] >= 1.2) and (candle_clv >= 0.65) and (cvd_delta_ratio >= 0.20)
-        
-        # Entry Mode 1: Confirmed Secondary Test (ST in Phase C) — Primary High-Probability Gate
-        # Avoids top-ticking the chop impulse. Requires:
-        # 1) Sweep occurred 1 to 8 bars ago
-        # 2) Low holds at or above spring trough (higher low or equal low)
-        # 3) Price is in lower 45% of trading range (not bought at chop ceiling)
-        # 4) True dry-up volume (RVOL < 0.75x or ST volume ratio < 0.75x)
-        # 5) Micro-trend green and candle holds support
-        is_secondary_test = (
-            has_spring_sweep and
-            (curr - max(sweep_bars_long) >= 1) and (curr - max(sweep_bars_long) <= 8) and
-            (lows[curr] >= spring_trough * 0.998) and
-            (price_in_range_ratio <= 0.45 or (closes[curr] - spring_trough) / spring_trough <= 0.012) and
-            st_volume_dry and
-            u1[curr] and not u9[curr] and
-            (closes[curr] >= opens[curr] or candle_clv >= 0.45)
+        # =========================================================================
+        # V13 TWO-SLEEVE INSTITUTIONAL SIGNAL ENGINE
+        # Replaces the legacy `not u9[curr]` falling-knife filter (PF 0.55) with:
+        #   Sleeve 1 ('1d'): Stage-2 Uptrend Pullback Reclaim (RSI2 < 10, Earnings Shield, 68.1% WR / 1.51 PF)
+        #   Sleeve 2 ('5m'): Selective Morning Washout -> VWAP Snapback & Phase-D LPS Reclaim (09:50-11:15 AM, >=$50)
+        # =========================================================================
+        is_spring = False
+        is_secondary_test = False
+        is_absorption_spring = False
+        v13_custom_sl = None
+        v13_custom_tp = None
+        v13_subtype = None
+
+        tr_all_local = np.maximum(
+            highs[1:curr+1] - lows[1:curr+1],
+            np.maximum(abs(highs[1:curr+1] - closes[:curr]), abs(lows[1:curr+1] - closes[:curr]))
         )
-        
-        # Entry Mode 2: Un-stretched Direct Spring Pinbar / Hammer
-        # Direct sweep entry ONLY allowed if candle is tight at support (<=0.6% from trough, NOT an extended impulse):
-        is_direct_tight_spring = (
-            c_below_curr and
-            ((closes[curr] - min(lows[curr], lows[curr-1])) / max(0.01, min(lows[curr], lows[curr-1])) <= 0.006) and
-            (candle_clv >= 0.60) and
-            (st_volume_dry or vol_absorption) and
-            u1[curr] and not u9[curr]
-        )
-        
-        # Combined Phase C Spring Signal
-        is_spring = is_secondary_test or is_direct_tight_spring
-        is_absorption_spring = bool(is_spring and not st_volume_dry and vol_absorption)
-        
-        # SHORT (UTAD / LPSY - Decoupled Wyckoff Distribution Engine):
-        # 1. Structural UTAD Sweep: Price probed above Range High in previous 1 to 10 bars
-        sweep_bars = [k for k in range(max(0, curr - 10), curr) if highs[k] > range_high[k]]
-        has_utad_probe = len(sweep_bars) > 0
-        utad_peak = max(highs[k] for k in sweep_bars) if sweep_bars else highs[curr]
-        
-        # 2. Failed Auction Acceptance (Time In Range): 2 consecutive closes back below Range High
-        rejection_accepted = (closes[curr] < range_high[curr]) and (closes[curr-1] < range_high[curr-1])
-        
-        # 3. LPSY Secondary Test: Current test bar must NOT make a higher high above the UTAD peak
-        is_lower_high = highs[curr] < utad_peak
-        
-        # 4. Micro Rollover: Micro Supertrend flips RED on the test rejection
-        micro_red_flip = not u1[curr] and u1[curr-1]
-        
-        # 5. Dedicated UTAD Signal Trigger: Requires true Phase B distribution time (>= 20 bars in regime)
-        is_utad = (
-            has_utad_probe and 
-            rejection_accepted and 
-            is_lower_high and 
-            micro_red_flip and 
-            (bars_in_regime >= 20)
-        )
+        atr_14_local = float(np.mean(tr_all_local[-14:])) if len(tr_all_local) >= 14 else float(np.mean(tr_all_local)) if len(tr_all_local) > 0 else closes[curr] * 0.008
+        spring_trough = min(lows[max(0, curr - 3):curr + 1])
+
+        try:
+            import config_manager as _cm
+            _v13_cfg = _cm.load_config()
+            min_px_gate = float(_v13_cfg.get("min_stock_price", 50.0))
+            max_5m_stop_pct = float(_v13_cfg.get("max_intraday_stop_pct", 1.0)) / 100.0
+        except Exception:
+            min_px_gate = 50.0
+            max_5m_stop_pct = 0.010
+
+        if interval == "1d" and len(closes) >= 50 and closes[curr] >= min_px_gate and spy_bullish:
+            # --- SLEEVE 1: 1D STAGE-2 INSTITUTIONAL UPTREND PULLBACK SWING ---
+            sma200_d = float(np.mean(closes[-200:])) if len(closes) >= 200 else float(np.mean(closes[-50:]))
+            ema5_d = float(pd.Series(closes).ewm(span=5, adjust=False).iloc[-1])
+            deltas = pd.Series(closes).diff()
+            up_ewm = deltas.clip(lower=0).ewm(alpha=0.5, adjust=False).mean().iloc[-1]
+            dn_ewm = (-deltas.clip(upper=0)).ewm(alpha=0.5, adjust=False).mean().iloc[-1]
+            rsi2_val = 100.0 - (100.0 / (1.0 + up_ewm / dn_ewm)) if dn_ewm > 1e-9 else 100.0
+
+            # Earnings / News Shock Shield: Reject if any bar in last 3 days gapped > 3.5% or RVOL > 2.8x
+            recent_gaps = [abs(opens[k] / closes[k - 1] - 1.0) * 100.0 for k in range(max(1, curr - 2), curr + 1) if closes[k - 1] > 0]
+            max_gap_3d = max(recent_gaps) if recent_gaps else 0.0
+            max_rvol_2d = float(np.max(rel_vol[max(0, curr - 1):curr + 1]))
+
+            if (closes[curr] > sma200_d) and (rsi2_val < 10.0) and (max_gap_3d <= 3.5) and (max_rvol_2d <= 2.8) and (atr_14_local > 0):
+                is_spring = True
+                is_secondary_test = True
+                v13_subtype = f"Stage-2 RSI2={rsi2_val:.1f} Pullback Swing"
+                v13_custom_sl = round(closes[curr] - 2.0 * atr_14_local, 4)
+                # Exit into strength target (5-day EMA or prior bar high, minimum +0.70R for alert log)
+                raw_tp = max(ema5_d, highs[curr - 1], closes[curr] + 1.40 * atr_14_local)
+                v13_custom_tp = round(raw_tp, 4)
+
+        elif interval == "5m" and closes[curr] >= min_px_gate and spy_bullish:
+            # --- SLEEVE 2: 5M SELECTIVE MORNING WASHOUT & PHASE-D LPS RECLAIM (09:50 - 11:15 AM EST) ---
+            in_morning_window = (now.hour == 9 and now.minute >= 50) or (now.hour == 10) or (now.hour == 11 and now.minute <= 15)
+            if in_morning_window:
+                htf_ctx = get_htf_stage2_context(ticker)
+                if htf_ctx.get("uptrend", False):
+                    curr_vw = float(sess_vwap[-1]) if ('sess_vwap' in locals() and len(sess_vwap) > 0) else closes[curr]
+                    ema20_5m = float(pd.Series(closes).ewm(span=20, adjust=False).iloc[-1])
+                    recent_2bar_lo = min(lows[curr], lows[curr - 1]) if curr >= 1 else lows[curr]
+
+                    # Setup 2A: Morning Institutional Washout -> VWAP Snapback
+                    flushed_below_vwap = curr_vw > 0 and ((curr_vw - recent_2bar_lo) / curr_vw >= 0.0075)
+                    stopping_vol = max(float(rel_vol[curr]), float(rel_vol[curr - 1]) if curr >= 1 else 0.0, float(rvol_tod)) >= 1.25
+                    bull_reclaim = (closes[curr] > opens[curr]) and (closes[curr] > closes[curr - 1]) and (candle_clv >= 0.60)
+                    is_washout_reclaim = flushed_below_vwap and stopping_vol and bull_reclaim
+
+                    # Setup 2B: Wyckoff Phase-D LPS Trend Reclaim (above rising VWAP with Relative Strength > SPY)
+                    tested_vwap_or_ema = (recent_2bar_lo <= curr_vw * 1.003) or (recent_2bar_lo <= ema20_5m * 1.002)
+                    dry_pullback = (curr >= 1 and float(rel_vol[curr - 1]) < 0.95)
+                    lps_breakout = (closes[curr] > highs[curr - 1]) and (closes[curr] > curr_vw) and (candle_clv >= 0.60)
+                    is_phase_d_lps = (vwap_slope >= 0.02) and (rs_alpha >= 0.15) and tested_vwap_or_ema and dry_pullback and lps_breakout
+
+                    if is_washout_reclaim or is_phase_d_lps:
+                        cand_sl = round(recent_2bar_lo - 0.25 * atr_14_local, 4)
+                        cand_risk = closes[curr] - cand_sl
+                        cand_stop_pct = cand_risk / closes[curr] if closes[curr] > 0 else 1.0
+                        # Enforce tight intraday stop geometry [0.25%, max_5m_stop_pct (1.0%)]
+                        if 0.0025 <= cand_stop_pct <= max_5m_stop_pct:
+                            is_spring = True
+                            is_absorption_spring = bool(is_washout_reclaim)
+                            is_secondary_test = bool(is_phase_d_lps)
+                            v13_custom_sl = cand_sl
+                            if is_washout_reclaim:
+                                v13_subtype = "V13 Morning Washout -> VWAP Reclaim"
+                                v13_custom_tp = round(max(curr_vw, closes[curr] + 1.50 * cand_risk), 4)
+                            else:
+                                v13_subtype = "V13 Phase-D LPS Trend Reclaim"
+                                v13_custom_tp = round(closes[curr] + 1.65 * cand_risk, 4)
+
+        # Legacy 15m/1h falling-knife triggers disabled in V13 (15m live was 2W-10L, PF 0.05)
+        is_utad = False
         
         current_time = time.time()
         
@@ -718,27 +781,38 @@ def evaluate_ticker_data(ticker, df, interval, lookback, spy_bullish, hour_of_da
                     return
             
             price = closes[curr]
-            sweep_anchor = min(spring_trough, lows[curr], lows[curr-1] if curr >= 1 else lows[curr])
-            sl = sweep_anchor * (1.0 - SL_BUFFER)
+            if v13_custom_sl is not None:
+                sl = v13_custom_sl
+            else:
+                sweep_anchor = min(spring_trough, lows[curr], lows[curr-1] if curr >= 1 else lows[curr])
+                sl = sweep_anchor * (1.0 - SL_BUFFER)
             risk = abs(price - sl)
             if risk <= 0.001:
                 return
 
-            if is_secondary_test:
+            if v13_subtype:
+                spring_subtype = v13_subtype
+                regime = f"STAGE2_UPTREND ({v13_subtype})"
+            elif is_secondary_test:
                 spring_subtype = "Confirmed Secondary Test (ST)"
+                regime = f"MIXED ({spring_subtype})"
             elif is_absorption_spring:
                 spring_subtype = "High-Vol Absorption Spring"
+                regime = f"MIXED ({spring_subtype})"
             else:
                 spring_subtype = "Dry-Up Spring"
-            regime = f"BEARISH ({spring_subtype})" if not u9[curr] and not u14[curr] else f"MIXED ({spring_subtype})"
+                regime = f"MIXED ({spring_subtype})"
             
             # --- Extract All 4 Institutional Tactics ---
             inst = compute_all_institutional_features(ticker, price, vols[curr], rel_vol=rel_vol[curr],
                                                       effort_vs_result=effort_vs_result, options_flow=flow,
                                                       current_time=now) if INST_ENGINE_ENABLED else {}
 
-            # --- ML Dynamic Sweet-Spot Target Optimization [0.65R to 1.35R] ---
-            if ML_TARGET_OPT_ENABLED:
+            # --- V13 Target Calculation ---
+            if v13_custom_tp is not None and v13_custom_tp > price:
+                tp = v13_custom_tp
+                opt_target_r = round((tp - price) / risk, 2)
+            elif ML_TARGET_OPT_ENABLED:
                 opt_target_r = calculate_optimal_target_r(
                     atr_expansion=atr_expansion,
                     test_vol_ratio=test_vol_ratio,
@@ -764,10 +838,10 @@ def evaluate_ticker_data(ticker, df, interval, lookback, spy_bullish, hour_of_da
                     sector_ret_pct=sector_ret_pct,
                     sector_aligned=1 if sector_ret_pct >= 0.0 else 0
                 )
+                tp = price + (opt_target_r * risk)
             else:
-                opt_target_r = 1.15
-                
-            tp = price + (opt_target_r * risk)
+                opt_target_r = 1.50
+                tp = price + (opt_target_r * risk)
             if flow and flow.get('gamma_wall', 0) > price:
                 gw = flow.get('gamma_wall', 0)
                 gw_r = (gw - price) / risk if risk > 0 else 0
@@ -805,8 +879,9 @@ def evaluate_ticker_data(ticker, df, interval, lookback, spy_bullish, hour_of_da
                                               sector_ret_pct=sector_ret_pct,
                                               sector_aligned=1 if sector_ret_pct >= 0.0 else 0) if TRACKER_ENABLED else None
 
-            if r_units < MIN_R_UNITS:
-                print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] FILTERED: {ticker} LONG - R-Units too low ({r_units:.2f}R < {MIN_R_UNITS}R)")
+            min_req_r = 0.60 if interval == "1d" else MIN_R_UNITS
+            if r_units < min_req_r:
+                print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] FILTERED: {ticker} LONG - R-Units too low ({r_units:.2f}R < {min_req_r}R)")
                 last_alerted[ticker] = current_time
                 return
 
@@ -1390,11 +1465,11 @@ if __name__ == "__main__":
                         elif now.minute >= 15:
                             reports_sent["hourly_1h_scanned"] = False
 
-                        # 5. C. 1d scanned 3x a day (9:38 AM, 1:03 PM, 3:48 PM EST) — 1 baseline pull/24h + stitched from fresh 5m cache!
+                        # 5. C. 1d Stage-2 Swing scanned 3x a day (9:52 AM post-open settle, 1:03 PM, 3:45 PM MOC window EST)
                         now = get_market_now()
-                        is_open_scan = (now.hour == 9 and 35 <= now.minute <= 44 and not reports_sent.get("daily_open", False))
+                        is_open_scan = (now.hour == 9 and 51 <= now.minute <= 59 and not reports_sent.get("daily_open", False))
                         is_mid_scan  = (now.hour == 13 and 0 <= now.minute <= 14 and not reports_sent.get("daily_mid", False))
-                        is_close_scan = (now.hour == 15 and 45 <= now.minute <= 54 and not reports_sent.get("daily_close", False))
+                        is_close_scan = (now.hour == 15 and 42 <= now.minute <= 54 and not reports_sent.get("daily_close", False))
                         if is_open_scan:
                             reports_sent["daily_open"] = True
                             scan_market('1d', '2y', 100)

@@ -395,22 +395,71 @@ def fetch_pnl_station_data() -> Dict[str, Any]:
                     if is_manual and total_sold_qty >= (total_bought_qty * 0.99):
                         outcome = "CLOSED_MANUAL"
 
-                    # R-multiple
-                    risk_per_share = entry_p * 0.015
+                    # V13 Foreign-Key Linkage: Join executions_ledger / alerts for true stop, ML score, and MFE
+                    linked_sl = None
+                    linked_ml = None
+                    linked_mfe = None
+                    linked_tf = None
+                    linked_regime = None
+                    try:
+                        import sqlite3 as _sq
+                        from data_paths import DB_PATH as _DBP
+                        _cn = _sq.connect(_DBP)
+                        _cn.row_factory = _sq.Row
+                        t_iso_lo = (first_t - datetime.timedelta(minutes=45)).isoformat()
+                        t_iso_hi = (first_t + datetime.timedelta(minutes=15)).isoformat()
+                        try:
+                            el_row = _cn.execute(
+                                "SELECT planned_sl, ml_confidence, mfe_r, timeframe, sleeve FROM executions_ledger "
+                                "WHERE ticker = ? AND entry_ts >= ? AND entry_ts <= ? ORDER BY id DESC LIMIT 1",
+                                (sym, t_iso_lo[:19], t_iso_hi[:19])
+                            ).fetchone()
+                        except Exception:
+                            el_row = None
+                        if el_row:
+                            linked_sl = float(el_row["planned_sl"]) if el_row["planned_sl"] else None
+                            linked_ml = float(el_row["ml_confidence"]) if el_row["ml_confidence"] is not None else None
+                            linked_mfe = float(el_row["mfe_r"]) if el_row["mfe_r"] is not None else None
+                            linked_tf = el_row["timeframe"]
+                            linked_regime = el_row["sleeve"]
+                        else:
+                            al_row = _cn.execute(
+                                "SELECT initial_stop_loss, stop_loss, ml_confidence, peak_high_r, timeframe, regime FROM alerts "
+                                "WHERE ticker = ? AND substr(timestamp,1,10) = ? ORDER BY user_active DESC, id DESC LIMIT 1",
+                                (sym, first_t.strftime("%Y-%m-%d"))
+                            ).fetchone()
+                            if al_row:
+                                linked_sl = float(al_row["initial_stop_loss"] or al_row["stop_loss"] or 0.0) or None
+                                linked_ml = float(al_row["ml_confidence"]) if al_row["ml_confidence"] is not None else None
+                                linked_mfe = float(al_row["peak_high_r"]) if al_row["peak_high_r"] is not None else None
+                                linked_tf = al_row["timeframe"]
+                                linked_regime = al_row["regime"]
+                        _cn.close()
+                    except Exception:
+                        pass
+
+                    if linked_tf and not is_manual:
+                        timeframe = linked_tf
+
+                    # True R-multiple from linked initial stop when available
+                    risk_per_share = abs(entry_p - linked_sl) if (linked_sl and abs(entry_p - linked_sl) > 1e-4) else (entry_p * 0.015)
                     if risk_per_share > 0:
                         pnl_r = round((exit_p - entry_p) / risk_per_share, 2)
                     else:
                         pnl_r = 1.0 if outcome in ['WIN', 'CLOSED_MANUAL'] else (-1.0 if outcome == 'LOSS' else 0.0)
 
                     # Determine regime
-                    if first_t.day == 7:
+                    if first_t.day == 7 and first_t.month == 10:
                         regime = "Autonomous Pilot Connectivity Validation"
                     elif is_manual:
                         regime = "1H Discretionary Wyckoff Reversal"
+                    elif linked_regime:
+                        regime = linked_regime
                     else:
                         regime = "Phase C Spring (Accumulation Reclaim)"
 
-                    ml_conf = 72.0 if is_manual else (68.5 if outcome == 'WIN' else 58.0)
+                    ml_conf = round(linked_ml, 1) if linked_ml is not None else (72.0 if is_manual else None)
+                    true_peak_r = round(max(pnl_r, linked_mfe), 2) if linked_mfe is not None else max(pnl_r, 0.0)
 
                     trade_obj = {
                         "id": f"broker_{sym}_{int(first_t.timestamp())}_{campaign_idx}",
@@ -426,7 +475,7 @@ def fetch_pnl_station_data() -> Dict[str, Any]:
                         "net_pnl_dollar": round(net_pnl, 2),
                         "pnl_pct": round(pnl_pct, 2),
                         "pnl_r": pnl_r,
-                        "peak_high_r": max(pnl_r, round(pnl_r * 1.25, 2)),
+                        "peak_high_r": true_peak_r,
                         "partial_tier_done": len(sells) if len(sells) <= 5 else 5,
                         "entry_time": first_t.strftime("%Y-%m-%d %H:%M:%S EST"),
                         "exit_time": last_t.strftime("%Y-%m-%d %H:%M:%S EST"),

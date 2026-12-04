@@ -164,11 +164,48 @@ def migrate():
             WHERE id = ? AND outcome = 'BREAKEVEN'
         """, (g_stat, g_out, g_exit, g_r, g_res, tid))
 
-    # 7. Contain simulated polling-lag loss blowouts to realistic stop-order execution (max -1.10R)
+    # 7. Create V13 executions_ledger table (100% deterministic broker-to-signal foreign key linkage)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS executions_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            alert_id INTEGER,
+            order_uuid TEXT,
+            ticker TEXT NOT NULL,
+            sleeve TEXT DEFAULT 'INTRADAY_5M',
+            timeframe TEXT DEFAULT '5m',
+            direction TEXT DEFAULT 'LONG',
+            entry_ts TEXT,
+            exit_ts TEXT,
+            entry_price REAL,
+            exit_price REAL,
+            shares REAL,
+            notional_dlr REAL,
+            planned_sl REAL,
+            planned_tp REAL,
+            risk_dlr REAL,
+            realized_pnl_dlr REAL,
+            realized_r REAL,
+            mfe_r REAL,
+            mae_r REAL,
+            ml_pred_r REAL,
+            ml_confidence REAL,
+            exit_reason TEXT,
+            status TEXT DEFAULT 'OPEN'
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_exec_ledger_ticker ON executions_ledger(ticker, entry_ts)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_exec_ledger_alert ON executions_ledger(alert_id)")
+
+    # 7b. Repair cash losses previously mislabeled as WIN due to Tier 3 breakeven slippage (e.g. LEU, CBOE)
     c.execute("""
         UPDATE alerts
-        SET pnl_r = -1.10
-        WHERE outcome = 'LOSS' AND pnl_r < -1.10
+        SET outcome = 'LOSS'
+        WHERE outcome = 'WIN' AND pnl_r < -0.05
+    """)
+    c.execute("""
+        UPDATE alerts
+        SET outcome = 'BREAKEVEN'
+        WHERE outcome = 'WIN' AND pnl_r >= -0.05 AND pnl_r <= 0.02
     """)
     # 8. Clean up any dummy test records from schema migration tests
     # 9. Expire stale paper alerts from prior test runs (only from prior days)

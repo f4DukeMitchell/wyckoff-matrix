@@ -49,6 +49,7 @@ DEFAULT_CHANGELOG = [
     {"date": "2026-11-02", "change": "30% BP per slot + sector circuit breaker + 35% ML floor"},
     {"date": "2026-11-05", "change": "ST dry-up gate, midday blackout, ML floor raised to 50%"},
     {"date": "2026-11-06", "change": "6-tier Exit Guardian (tiers 1-3 stop-only, bank 50%/35% at T4/T5)"},
+    {"date": "2026-12-04", "change": "V13 Two-Sleeve Engine (Stage-2 1D Swing + 09:50-11:15 5m Reclaim) + $5 Risk-Parity 1R + Walk-Forward Expected-R ML"},
 ]
 
 
@@ -392,7 +393,14 @@ def learning_health(df: pd.DataFrame, model_meta: Optional[dict]) -> List[Dict[s
                            "detail": ", ".join(dead) + " — not being populated; remove or fix the feed."})
         acc = _f(model_meta.get("model_accuracy"))
         wr_before = _f(model_meta.get("win_rate_before"))
-        if acc and wr_before:
+        m_status = str(model_meta.get("status") or "")
+        m_notes = str(model_meta.get("notes") or "")
+        if "V13 Purged Walk-Forward" in m_notes:
+            lvl = "GREEN" if m_status == "ENFORCE_PROVEN" else "AMBER"
+            checks.append({"level": lvl, "item": f"Walk-Forward ML Gate: {m_status}",
+                           "detail": m_notes + (" — actively filtering trades." if m_status == "ENFORCE_PROVEN"
+                                                else " — held in SHADOW mode until OOS PF >= 1.25 on N >= 40 unseen trades.")})
+        elif acc and wr_before:
             naive = max(wr_before, 100 - wr_before)
             lvl = "RED" if acc - naive < 5 else ("AMBER" if acc - naive < 10 else "GREEN")
             checks.append({"level": lvl, "item": f"Accuracy {acc:.1f}% vs {naive:.1f}% naive baseline",

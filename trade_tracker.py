@@ -219,9 +219,15 @@ def calculate_ml_confidence(bars_in_regime, vwap_distance, atr_expansion, hour_o
                 features = pd.DataFrame([{col: feat_dict.get(col, 0.0) for col in active_model.feature_names_in_}])
             else:
                 features = pd.DataFrame([feat_dict])
-            # Probability of target == 1 (WIN)
-            prob = active_model.predict_proba(features)[0][1] * 100.0
-            return round(float(prob), 1)
+
+            # V13 Expected-R Regressor support: 50.0% = 0.00R breakeven, 60.0% = +0.20R, 75.0% = +0.50R
+            if hasattr(active_model, 'predict_proba'):
+                prob = active_model.predict_proba(features)[0][1] * 100.0
+                return round(float(prob), 1)
+            else:
+                pred_r = float(active_model.predict(features)[0])
+                mapped_score = max(5.0, min(95.0, 50.0 + pred_r * 50.0))
+                return round(mapped_score, 1)
         except Exception as e:
             print(f"ML scoring error: {e}")
 
@@ -239,6 +245,91 @@ def get_active_model_version():
         return row[0] if row else 'v1.1'
     except:
         return 'v1.1'
+
+def ensure_executions_ledger():
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS executions_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                alert_id INTEGER,
+                order_uuid TEXT,
+                ticker TEXT NOT NULL,
+                sleeve TEXT DEFAULT 'INTRADAY_5M',
+                timeframe TEXT DEFAULT '5m',
+                direction TEXT DEFAULT 'LONG',
+                entry_ts TEXT,
+                exit_ts TEXT,
+                entry_price REAL,
+                exit_price REAL,
+                shares REAL,
+                notional_dlr REAL,
+                planned_sl REAL,
+                planned_tp REAL,
+                risk_dlr REAL,
+                realized_pnl_dlr REAL,
+                realized_r REAL,
+                mfe_r REAL,
+                mae_r REAL,
+                ml_pred_r REAL,
+                ml_confidence REAL,
+                exit_reason TEXT,
+                status TEXT DEFAULT 'OPEN'
+            )
+        """)
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[Tracker] executions_ledger init notice: {e}")
+
+
+def record_execution_open(alert_id, order_uuid, ticker, sleeve, timeframe, entry_price, shares, notional_dlr,
+                          planned_sl, planned_tp, risk_dlr, ml_confidence=None, ml_pred_r=None):
+    ensure_executions_ledger()
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO executions_ledger
+            (alert_id, order_uuid, ticker, sleeve, timeframe, direction, entry_ts, entry_price, shares,
+             notional_dlr, planned_sl, planned_tp, risk_dlr, ml_confidence, ml_pred_r, status)
+            VALUES (?, ?, ?, ?, ?, 'LONG', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+        """, (alert_id, str(order_uuid or ''), ticker.upper(), sleeve, timeframe, get_est_now().isoformat(),
+              entry_price, shares, notional_dlr, planned_sl, planned_tp, risk_dlr, ml_confidence, ml_pred_r))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[Tracker] record_execution_open error: {e}")
+
+
+def record_execution_close(alert_id=None, ticker=None, exit_price=None, realized_r=None, mfe_r=None, exit_reason="EXIT"):
+    ensure_executions_ledger()
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        c = conn.cursor()
+        row = None
+        if alert_id:
+            row = c.execute("SELECT * FROM executions_ledger WHERE alert_id = ? AND status = 'OPEN' ORDER BY id DESC LIMIT 1", (alert_id,)).fetchone()
+        if not row and ticker:
+            row = c.execute("SELECT * FROM executions_ledger WHERE ticker = ? AND status = 'OPEN' ORDER BY id DESC LIMIT 1", (ticker.upper(),)).fetchone()
+        if row:
+            ep = float(row["entry_price"] or 0.0)
+            sh = float(row["shares"] or 0.0)
+            xp = float(exit_price or ep)
+            pnl_dlr = round((xp - ep) * sh, 2) if (ep > 0 and sh > 0) else None
+            c.execute("""
+                UPDATE executions_ledger
+                SET exit_ts = ?, exit_price = ?, realized_pnl_dlr = ?, realized_r = ?, mfe_r = COALESCE(?, mfe_r),
+                    exit_reason = ?, status = 'CLOSED'
+                WHERE id = ?
+            """, (get_est_now().isoformat(), xp, pnl_dlr, realized_r, mfe_r, exit_reason, row["id"]))
+            conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[Tracker] record_execution_close error: {e}")
+
 
 def log_alert(ticker, direction, entry_price, stop_loss, take_profit, regime,
               timeframe='5m', pcr=None, sentiment=None, bars_in_regime=0,
@@ -258,7 +349,19 @@ def log_alert(ticker, direction, entry_price, stop_loss, take_profit, regime,
     try:
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
-        timestamp = get_est_now().isoformat()
+        now_dt = get_est_now()
+        timestamp = now_dt.isoformat()
+
+        # V13 Deduplication Guard: Never log duplicate same-candle signals (prevents OOB accuracy inflation)
+        dedup_mins = {'1m': 1, '5m': 4, '15m': 14, '1h': 55, '1d': 720}.get(str(timeframe).lower(), 4)
+        cutoff_iso = (now_dt - datetime.timedelta(minutes=dedup_mins)).isoformat()
+        existing = cursor.execute(
+            "SELECT id FROM alerts WHERE ticker = ? AND timeframe = ? AND direction = ? AND timestamp >= ? ORDER BY id DESC LIMIT 1",
+            (ticker, timeframe, direction, cutoff_iso)
+        ).fetchone()
+        if existing:
+            return existing[0]
+
         active_version = model_version or get_active_model_version()
         cursor.execute('''
             INSERT INTO alerts (ticker, direction, entry_price, stop_loss, take_profit, regime,
@@ -392,17 +495,25 @@ def check_open_trades():
                     outcome = 'LOSS'
                     exit_price = price
 
-            # --- EOD Session Flatten for Paper Day Trades (1m, 5m, 15m) ---
-            # Strictly applies to non-broker paper simulations after 3:55 PM EST (or stale prior-day trades)
-            if outcome == 'OPEN' and trade.get('user_active') != 1 and str(trade.get('timeframe', '5m')).lower() in ['1m', '5m', '15m']:
+            # --- EOD Session Flatten for Paper Day Trades (1m, 5m, 15m) & 7-Day Time Stop for 1D Swings ---
+            if outcome == 'OPEN' and trade.get('user_active') != 1:
+                tf_lower = str(trade.get('timeframe', '5m')).lower()
                 now_est = get_est_now()
                 now_t = now_est.time()
                 ts_str = str(trade.get('timestamp') or '')[:10]
                 today_str = now_est.strftime('%Y-%m-%d')
                 is_prior_day = bool(ts_str and len(ts_str) == 10 and ts_str < today_str)
-                if now_t >= datetime.time(15, 55) or is_prior_day:
-                    outcome = 'CLOSED'
+                if tf_lower in ['1m', '5m', '15m'] and (now_t >= datetime.time(15, 55) or is_prior_day):
+                    outcome = 'EOD_RESOLVE'
                     exit_price = price
+                elif tf_lower == '1d' and ts_str and len(ts_str) == 10:
+                    try:
+                        age_days = (now_est.date() - datetime.date.fromisoformat(ts_str)).days
+                        if age_days >= 9:  # ~7 trading days max hold
+                            outcome = 'EOD_RESOLVE'
+                            exit_price = price
+                    except Exception:
+                        pass
 
             # --- Feature 1: Breakeven Stop Ratchet (+0.75R) ---
             if outcome == 'OPEN':
@@ -445,17 +556,22 @@ def check_open_trades():
                 if init_risk <= 0.0001:
                     init_risk = max(0.01, abs(entry_price * 0.01))
 
+                # V13 Fix: Compute true signed realized R (no -1.10R loss-capping bias, no dropping 44% EOD trades!)
+                signed_gain = (exit_price - entry_price) if direction == 'LONG' else (entry_price - exit_price)
+                signed_r = round(signed_gain / init_risk, 2)
+
                 ghost_stat = None
-                if (b_set or is_be_level) and outcome == 'LOSS':
+                if outcome == 'EOD_RESOLVE':
+                    pnl_r = signed_r
+                    outcome = 'WIN' if signed_r > 0.05 else ('LOSS' if signed_r < -0.05 else 'BREAKEVEN')
+                    ghost_stat = 'EOD_PAPER_FLATTEN'
+                elif (b_set or is_be_level) and outcome == 'LOSS' and abs(signed_r) <= 0.06:
                     outcome = 'BREAKEVEN'
-                    pnl_r = 0.0
+                    pnl_r = round(signed_r, 2)
                     ghost_stat = 'MONITORING'
-                elif outcome == 'WIN':
-                    pnl_r = round(abs(exit_price - entry_price) / init_risk, 2)
                 else:
-                    # Realistic execution containment: cap simulated stop-loss fill slippage to max -1.10R
-                    raw_loss_r = round(abs(exit_price - entry_price) / init_risk, 2)
-                    pnl_r = max(-1.10, -raw_loss_r)
+                    pnl_r = signed_r
+                    outcome = 'WIN' if signed_r > 0.05 else ('LOSS' if signed_r < -0.05 else 'BREAKEVEN')
                     
                 if ghost_stat:
                     cursor.execute('''

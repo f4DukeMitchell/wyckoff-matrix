@@ -87,6 +87,11 @@ def check_eod_flatten(trades, live_prices, conn):
             SET outcome = ?, exit_price = ?, pnl_r = ?, ghost_status = 'EOD_FLATTEN'
             WHERE id = ?
         """, (outcome, price, curr_r, trade_id))
+        try:
+            from trade_tracker import record_execution_close
+            record_execution_close(alert_id=trade_id, ticker=sym, exit_price=price, realized_r=curr_r, exit_reason='EOD_FLATTEN')
+        except Exception:
+            pass
 
         summary_lines.append(f"• {sym} ({direction}): Closed @ ${price:.2f} ({curr_r:+.2f}R, {outcome})")
 
@@ -372,8 +377,65 @@ def run_guardian_cycle():
         # -------------------------------------------------------------
         tp = float(t.get('take_profit') or 0.0)
         target_gain = abs(tp - entry) if (tp > 0 and entry > 0) else 0.0
-        setup_target_r = float(t.get('optimal_target_r') or (target_gain / init_risk if init_risk > 0.001 and target_gain > 0 else 1.15))
+        setup_target_r = float(t.get('optimal_target_r') or (target_gain / init_risk if init_risk > 0.001 and target_gain > 0 else 1.50))
         setup_target_r = max(0.55, setup_target_r)
+
+        # -------------------------------------------------------------
+        # V13 SLEEVE 1: 1D STAGE-2 INSTITUTIONAL SWING EXIT ENGINE
+        # Exits into strength (TP / Daily EMA5 / Prior Day High) or Catastrophe Stop / 7-Trading-Day Time Stop.
+        # Because there is no PDT restriction, Day-1 intraday snapbacks to TP can be harvested immediately!
+        # -------------------------------------------------------------
+        tf_mode = str(t.get('timeframe') or '5m').lower()
+        if tf_mode == '1d':
+            swing_exit_reason = None
+            if (is_long and price <= curr_sl) or ((not is_long) and price >= curr_sl):
+                swing_exit_reason = "SWING_CATASTROPHE_STOP"
+            elif tp > 0 and ((is_long and price >= tp) or ((not is_long) and price <= tp)):
+                swing_exit_reason = "SWING_STRENGTH_TP"
+            elif now_mkt.hour == 15 and now_mkt.minute >= 42:
+                # Afternoon MOC Strength & Time-Stop Evaluation (3:42 PM - 3:59 PM EST)
+                ts_raw = str(t.get('timestamp') or '')[:10]
+                age_cal_days = 0
+                try:
+                    if len(ts_raw) == 10:
+                        age_cal_days = (now_mkt.date() - datetime.date.fromisoformat(ts_raw)).days
+                except Exception:
+                    pass
+                try:
+                    from data_feed_public import get_public_bars_sync
+                    d1_bars = get_public_bars_sync(sym, "1d")
+                    if d1_bars is not None and len(d1_bars) >= 6:
+                        c_d = d1_bars["Close"].values.flatten().astype(float)
+                        h_d = d1_bars["High"].values.flatten().astype(float)
+                        ema5_now = float(pd.Series(c_d).ewm(span=5, adjust=False).iloc[-1])
+                        prev_hi = float(h_d[-2])
+                        if price > ema5_now or (age_cal_days >= 2 and price > prev_hi):
+                            swing_exit_reason = "SWING_EMA5_RECLAIM"
+                except Exception:
+                    pass
+                if not swing_exit_reason and age_cal_days >= 9:
+                    swing_exit_reason = "SWING_7D_TIME_STOP"
+
+            if swing_exit_reason:
+                try:
+                    from public_executor import execute_exit_position
+                    execute_exit_position(sym, direction=direction)
+                except Exception as ex:
+                    print(f"[{get_est_now_str()}] [Guardian] 1D Swing exit error for {sym}: {ex}")
+                final_r = round(curr_r, 2)
+                outcome = 'WIN' if (final_r > 0.03 and price > entry) else ('BREAKEVEN' if abs(final_r) <= 0.05 else 'LOSS')
+                c.execute("UPDATE alerts SET outcome = ?, exit_price = ?, pnl_r = ?, ghost_status = ? WHERE id = ?",
+                          (outcome, price, final_r, swing_exit_reason, trade_id))
+                conn.commit()
+                try:
+                    from trade_tracker import record_execution_close
+                    record_execution_close(alert_id=trade_id, ticker=sym, exit_price=price, realized_r=final_r, mfe_r=peak_r, exit_reason=swing_exit_reason)
+                except Exception:
+                    pass
+                sw_msg = f"🏛️ [GUARDIAN] V13 SWING EXIT ({swing_exit_reason}): {sym} closed @ ${price:.2f} ({outcome}, {final_r:+.2f}R)!"
+                print(f"[{get_est_now_str()}] {sw_msg}")
+                send_tg(sw_msg)
+            continue
 
         # Dynamic Thresholds based on Expected Target R:
         t1_thresh_r = round(setup_target_r * 0.20, 2)  # 20% of Target
@@ -552,6 +614,11 @@ def run_guardian_cycle():
                 c.execute("UPDATE alerts SET outcome = 'WIN', exit_price = ?, pnl_r = ? WHERE id = ?", (price, final_r, trade_id))
                 conn.commit()
                 try:
+                    from trade_tracker import record_execution_close
+                    record_execution_close(alert_id=trade_id, ticker=sym, exit_price=price, realized_r=final_r, mfe_r=peak_r, exit_reason='RUNNER_TRAIL_EXIT')
+                except Exception:
+                    pass
+                try:
                     from ai_brain import record_frank_post_trade_learning
                     record_frank_post_trade_learning(sym, 'WIN', final_r, entry, price, tier, 'RUNNER_TRAIL_EXIT')
                 except Exception:
@@ -577,9 +644,11 @@ def run_guardian_cycle():
                     print(f"[{get_est_now_str()}] [Guardian] Stop exit error for {sym}: {ex}")
 
                 final_r = round(curr_r, 2)
-                if final_r > 0.05 or tier >= 3:
+                # V13 Fix: Only classify as WIN when realized price strictly beat entry (never label slipped breakeven losses as WIN!)
+                realized_green = (price > entry) if is_long else (price < entry)
+                if final_r > 0.03 and realized_green:
                     outcome = 'WIN'
-                elif abs(final_r) <= 0.05 or be_set:
+                elif abs(final_r) <= 0.05:
                     outcome = 'BREAKEVEN'
                 else:
                     outcome = 'LOSS'
@@ -595,6 +664,11 @@ def run_guardian_cycle():
                     WHERE id = ?
                 """, (outcome, price, final_r, trade_id))
                 conn.commit()
+                try:
+                    from trade_tracker import record_execution_close
+                    record_execution_close(alert_id=trade_id, ticker=sym, exit_price=price, realized_r=final_r, mfe_r=peak_r, exit_reason='STOP_EXIT')
+                except Exception:
+                    pass
                 try:
                     from ai_brain import record_frank_post_trade_learning
                     record_frank_post_trade_learning(sym, outcome, final_r, entry, price, tier, 'STOP_EXIT')

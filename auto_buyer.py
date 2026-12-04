@@ -29,11 +29,11 @@ def get_config():
 # Configurable dynamically via auto_buyer_config.json / min_ml_conf (default 25.0%).
 AUTO_BUY_MIN_ML_CONF = float(os.getenv("AUTO_BUY_MIN_ML_CONF", "50.0"))
 
-# Allowed Auto-Buy Timeframes: 5m Day Trades & 15m Momentum Springs
-AUTO_BUY_ALLOWED_TIMEFRAMES = ["5m", "15m"]
+# Allowed Auto-Buy Timeframes: V13 5m Intraday Sniper & 1d Stage-2 Swing (15m disabled: 2W-10L, PF 0.05)
+AUTO_BUY_ALLOWED_TIMEFRAMES = ["5m", "1d"]
 
-# Window: 9:40 AM to 3:58 PM EST (Skip 9:30-9:40 AM open order imbalance; capture expansion through afternoon closing cross)
-AUTO_BUY_START_TIME = datetime.time(9, 40)
+# V13 Window: Skip 9:30-9:49 AM opening-bell chaos (-$156.95 historical bleed); begin at 9:50 AM EST
+AUTO_BUY_START_TIME = datetime.time(9, 50)
 AUTO_BUY_END_TIME = datetime.time(15, 58)
 LUNCH_START_TIME = datetime.time(12, 30)
 LUNCH_END_TIME = datetime.time(13, 30)
@@ -373,43 +373,80 @@ def process_standby_queue():
 
     save_standby_queue(remaining_q)
 
-def check_auto_buy_eligibility(ticker, ml_conf, timeframe="5m"):
+def _is_ml_model_proven_for_gating(cfg: dict) -> bool:
     """
-    Evaluates whether an incoming Wyckoff Spring signal satisfies all institutional guardrails.
+    Returns True ONLY if ml_gate_mode == 'ALWAYS_ENFORCE' or the latest Champion model
+    in ml_model_history passed the Purged Walk-Forward out-of-sample gate (status == 'ENFORCE_PROVEN').
+    """
+    mode = str(cfg.get("ml_gate_mode", "WALK_FORWARD_PROVE_IT")).upper()
+    if mode == "ALWAYS_ENFORCE":
+        return True
+    if mode == "SHADOW":
+        return False
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        row = conn.execute("SELECT status FROM ml_model_history ORDER BY id DESC LIMIT 1").fetchone()
+        conn.close()
+        return bool(row and str(row[0]).upper() == "ENFORCE_PROVEN")
+    except Exception:
+        return False
+
+
+def check_auto_buy_eligibility(ticker, ml_conf, timeframe="5m", price=None, sl=None):
+    """
+    Evaluates whether an incoming V13 signal satisfies all sleeve, timing, price, stop-width, and sector guardrails.
     Returns (eligible: bool, reason: str)
     """
     cfg = get_config()
     if not cfg.get("auto_buy_enabled", True):
         return False, "AUTO_BUY_DISABLED"
 
-    # 0. Timeframe Guardrail (5m, 15m, and 1m day trades allowed)
-    allowed_tf = cfg.get("allowed_timeframes", AUTO_BUY_ALLOWED_TIMEFRAMES)
-    if (timeframe or "").lower() not in [t.lower() for t in allowed_tf]:
+    tf_clean = (timeframe or "5m").lower()
+    allowed_tf = [t.lower() for t in cfg.get("allowed_timeframes", AUTO_BUY_ALLOWED_TIMEFRAMES)]
+    if tf_clean not in allowed_tf:
         return False, f"TIMEFRAME_RESTRICTED ({timeframe} not in {allowed_tf})"
+
+    if tf_clean == "5m" and not cfg.get("enable_intraday_sleeve", True):
+        return False, "INTRADAY_SLEEVE_DISABLED"
+    if tf_clean == "1d" and not cfg.get("enable_swing_sleeve", True):
+        return False, "SWING_SLEEVE_DISABLED"
+
+    min_px = float(cfg.get("min_stock_price", 50.0))
+    if price is not None and float(price) < min_px:
+        return False, f"PRICE_BELOW_FLOOR (${float(price):.2f} < ${min_px:.2f})"
 
     now = get_market_time()
     current_t = now.time()
 
-    # 1. Opening Expansion Gate (Must be >= 9:40 AM EST)
+    # 1. Opening Settle Gate (Must be >= 9:50 AM EST for all sleeves)
     if current_t < AUTO_BUY_START_TIME:
-        return False, f"WAITING_FOR_940AM_CONFIRMATION (Current: {current_t.strftime('%H:%M:%S')})"
+        return False, f"WAITING_FOR_950AM_SETTLE (Current: {current_t.strftime('%H:%M:%S')})"
 
-    # 2. End-of-Day Cutoff (Active through 3:58 PM EST ahead of market close)
     if current_t > AUTO_BUY_END_TIME:
         return False, f"AFTER_3:58PM_CUTOFF (Current: {current_t.strftime('%H:%M:%S')})"
 
-    # 3. Midday Chop Blackout (11:15 AM - 2:00 PM EST)
-    # Institutional volume dries up and false breakout chop dominates the midday session.
-    # New day-trade entries are strictly suppressed; high-probability execution resumes at 2:00 PM EST.
-    MIDDAY_BLACKOUT_START = datetime.time(11, 15)
-    MIDDAY_BLACKOUT_END = datetime.time(14, 0)
-    if MIDDAY_BLACKOUT_START <= current_t < MIDDAY_BLACKOUT_END:
-        return False, f"MIDDAY_CHOP_BLACKOUT (11:15-14:00 EST: {current_t.strftime('%H:%M:%S')})" 
+    # 2. Sleeve-Specific Execution Windows
+    if tf_clean == "5m":
+        # Sleeve 2 Intraday Sniper: Strictly 09:50 - 11:15 AM EST (proven PF 1.92 pocket; avoids midday/late-day chop)
+        if current_t > datetime.time(11, 15):
+            return False, f"OUTSIDE_5M_MORNING_WINDOW (09:50-11:15 EST only: {current_t.strftime('%H:%M:%S')})"
+        if price is not None and sl is not None and float(price) > 0:
+            stop_pct = abs(float(price) - float(sl)) / float(price) * 100.0
+            max_stop = float(cfg.get("max_intraday_stop_pct", 1.0)) + 0.05
+            if stop_pct > max_stop:
+                return False, f"INTRADAY_STOP_TOO_WIDE ({stop_pct:.2f}% > {max_stop:.2f}%)"
+    elif tf_clean == "1d":
+        # Sleeve 1 Stage-2 Swing: Post-open settle (09:50-10:35 AM) or MOC window (15:35-15:56 PM)
+        in_am_swing = datetime.time(9, 50) <= current_t <= datetime.time(10, 35)
+        in_pm_swing = datetime.time(15, 35) <= current_t <= datetime.time(15, 56)
+        if not (in_am_swing or in_pm_swing):
+            return False, f"OUTSIDE_1D_SWING_WINDOW ({current_t.strftime('%H:%M:%S')})"
 
-    # 4. ML Confidence Gate (Calibrated to Frank's Regularized Forest: default 25.0% floor)
+    # 3. Walk-Forward Validated ML Gate (Only blocks trades if model passed OOS PF >= 1.25 gate)
     min_ml_floor = float(cfg.get("min_ml_conf", AUTO_BUY_MIN_ML_CONF))
-    if ml_conf is not None and ml_conf < min_ml_floor:
-        return False, f"ML_CONF_TOO_LOW ({ml_conf:.1f}% < {min_ml_floor:.1f}%)"
+    if _is_ml_model_proven_for_gating(cfg):
+        if ml_conf is not None and ml_conf < min_ml_floor:
+            return False, f"ML_CONF_TOO_LOW ({ml_conf:.1f}% < {min_ml_floor:.1f}%)"
 
     # 4b. Frank Wyckoff Dynamic Sector Guard & Circuit Breaker Gate
     try:
@@ -756,20 +793,20 @@ def rebalance_and_calculate_dynamic_trim(ticker: str, price: float, bp: float, c
 
 def execute_autonomous_spring_buy(trade_id, ticker, price, sl, tp, ml_conf, timeframe="5m", target_r=None, is_standby_fill=False):
     """
-    Submits a market fractional BUY to Public.com, marks the trade active in DB,
-    and dispatches instant notifications with dynamic Target-Relative Ladder.
+    Submits a market fractional BUY to Public.com using V13 Risk-Parity 1R sizing,
+    links the broker order UUID into executions_ledger, and dispatches live notifications.
     """
-    eligible, reason = check_auto_buy_eligibility(ticker, ml_conf, timeframe=timeframe)
+    eligible, reason = check_auto_buy_eligibility(ticker, ml_conf, timeframe=timeframe, price=price, sl=sl)
     if not eligible:
         print(f"[{get_market_time().strftime('%H:%M:%S')}] Auto-Buy Bypassed for {ticker} ({timeframe}): {reason}")
         return False, reason
 
     cfg = get_config()
     max_concurrent = int(cfg.get("max_concurrent", 3))
-    alpha_rotation_enabled = bool(cfg.get("alpha_rotation_enabled", True))
+    alpha_rotation_enabled = bool(cfg.get("alpha_rotation_enabled", False))
     min_gap = float(cfg.get("min_rotation_gap", 8.0))
 
-    # Pre-buy check: if at capacity, execute alpha rotation on stagnant candidate
+    # Pre-buy check: if at capacity, optionally execute alpha rotation on stagnant candidate
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute("SELECT COUNT(DISTINCT UPPER(ticker)) FROM alerts WHERE outcome = 'OPEN' AND user_active = 1")
@@ -781,22 +818,36 @@ def execute_autonomous_spring_buy(trade_id, ticker, price, sl, tp, ml_conf, time
         if can_rotate and candidate:
             execute_alpha_rotation(candidate, ticker, ml_conf, timeframe)
             time.sleep(1.5)
+            curr_active = max(0, curr_active - 1)
 
-    # Determine allocation based on user configuration and target R
+    # Determine allocation based on V13 Risk-Parity (1R = fixed $) or legacy mode
     from public_executor import get_account_capital_summary
     cap_summary = get_account_capital_summary()
-    bp = cap_summary.get('buying_power', 0.0)
+    bp = float(cap_summary.get('buying_power', 0.0))
 
     init_risk = abs(price - sl)
-    calc_target_r = target_r if target_r is not None else (abs(tp - price) / init_risk if (init_risk > 0.001 and tp > 0) else 1.15)
-    calc_target_r = max(0.65, calc_target_r)
+    calc_target_r = target_r if target_r is not None else (abs(tp - price) / init_risk if (init_risk > 0.001 and tp > 0) else 1.50)
+    calc_target_r = max(0.60, calc_target_r)
 
     cfg = get_config()
-    alloc_mode = cfg.get("alloc_mode", "DYNAMIC_TRIM")
+    alloc_mode = cfg.get("alloc_mode", "RISK_PARITY")
     min_ml_floor = float(cfg.get("min_ml_conf", AUTO_BUY_MIN_ML_CONF))
-    
+    actual_risk_dlr = None
+
     rebalance_note = None
-    if alloc_mode == "DYNAMIC_TRIM":
+    if alloc_mode == "RISK_PARITY":
+        if bp < 15.0:
+            return False, f"INSUFFICIENT_BUYING_POWER (${bp:.2f})"
+        rp = config_manager.calculate_risk_parity_allocation(bp, price, sl, active_count=curr_active, cfg=cfg)
+        dollar_alloc = rp["final_alloc"]
+        actual_risk_dlr = rp["actual_dlr_risk"]
+        if dollar_alloc < 10.0:
+            return False, f"RISK_PARITY_ALLOC_TOO_SMALL (${dollar_alloc:.2f})"
+        base_alloc = dollar_alloc
+        mult = 1.00
+        sizing = {"target_weighted": False, "alloc_mode": "RISK_PARITY"}
+        rebalance_note = f"V13 Risk-Parity: 1R Max Loss = ${actual_risk_dlr:.2f} (Stop Width: {rp['stop_pct']:.2f}%)"
+    elif alloc_mode == "DYNAMIC_TRIM":
         ok, reason, dollar_alloc, rebalance_note = rebalance_and_calculate_dynamic_trim(ticker, price, bp, cfg)
         if not ok:
             print(f"[{get_market_time().strftime('%H:%M:%S')}] Dynamic Trim Bypassed for {ticker}: {reason}")
@@ -807,7 +858,7 @@ def execute_autonomous_spring_buy(trade_id, ticker, price, sl, tp, ml_conf, time
         mult = 1.00
         sizing = {"target_weighted": False, "alloc_mode": "DYNAMIC_TRIM"}
     else:
-        sizing = config_manager.calculate_sizing_allocation(bp, target_r=calc_target_r)
+        sizing = config_manager.calculate_sizing_allocation(bp, target_r=calc_target_r, entry_price=price, stop_price=sl)
         dollar_alloc = sizing['final_alloc']
         base_alloc = sizing['base_alloc']
         mult = sizing['multiplier']
@@ -834,22 +885,37 @@ def execute_autonomous_spring_buy(trade_id, ticker, price, sl, tp, ml_conf, time
         status = order_res.get('status', 'SUBMITTED')
         order_uuid = order_res.get('order_id', 'N/A')
 
-        # Allow broker 1.5s to settle fill and sync initial_shares
+        # Allow broker 1.5s to settle fill and sync initial_shares + executions_ledger
         time.sleep(1.5)
+        filled_qty = round(dollar_alloc / price, 5) if price > 0 else 0.0
+        filled_entry = price
         try:
             from public_executor import get_broker_portfolio_positions
             broker_pos = get_broker_portfolio_positions()
             for p in broker_pos:
                 if p['ticker'].upper() == ticker.upper():
-                    qty = float(p['quantity'])
+                    filled_qty = float(p['quantity'])
+                    filled_entry = float(p.get('entry_price') or price)
                     conn = sqlite3.connect(DB_PATH)
                     c = conn.cursor()
-                    c.execute("UPDATE alerts SET initial_shares = ? WHERE id = ?", (qty, trade_id))
+                    c.execute("UPDATE alerts SET initial_shares = ? WHERE id = ?", (filled_qty, trade_id))
                     conn.commit()
                     conn.close()
                     break
         except Exception as pe:
             print(f"Initial shares sync notice: {pe}")
+
+        try:
+            from trade_tracker import record_execution_open
+            sleeve_lbl = "STAGE2_SWING_1D" if str(timeframe).lower() == "1d" else "INTRADAY_SNIPER_5M"
+            est_risk_dlr = actual_risk_dlr if actual_risk_dlr is not None else round(abs(filled_entry - sl) * filled_qty, 2)
+            record_execution_open(
+                alert_id=trade_id, order_uuid=order_uuid, ticker=ticker, sleeve=sleeve_lbl,
+                timeframe=timeframe, entry_price=filled_entry, shares=filled_qty, notional_dlr=dollar_alloc,
+                planned_sl=sl, planned_tp=tp, risk_dlr=est_risk_dlr, ml_confidence=ml_conf
+            )
+        except Exception as le:
+            print(f"[AutoBuyer] executions_ledger open log notice: {le}")
 
         # Telegram Alert
         conf_str = f" | ML Edge: {ml_conf:.1f}%" if ml_conf is not None else ""
